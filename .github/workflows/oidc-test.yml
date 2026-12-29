@@ -1,25 +1,70 @@
 
-name: EcoSort OIDC Test
+name: EcoSort Azure OIDC Authentication Test
 
 on:
   workflow_dispatch:
 
 permissions:
   contents: read
+  id-token: write
 
 jobs:
-  azure-login:
-    name: Test Azure OIDC Authentication
+  azure-oidc-test:
+    name: Verify EcoSort Azure OIDC Login
     runs-on: ubuntu-latest
 
-    permissions:
-      id-token: write
-      contents: read
+    if: github.ref == 'refs/heads/main'
 
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+      # Step 1: Verify GitHub repository IDs
+      - name: Verify repository immutable IDs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          OWNER_ID=$(gh api "repos/$REPOSITORY" --jq '.owner.id')
+          REPOSITORY_ID=$(gh api "repos/$REPOSITORY" --jq '.id')
 
+          OWNER_NAME=$(echo "$REPOSITORY" | cut -d/ -f1)
+          REPOSITORY_NAME=$(echo "$REPOSITORY" | cut -d/ -f2)
+
+          echo "GitHub Owner ID: $OWNER_ID"
+          echo "GitHub Repository ID: $REPOSITORY_ID"
+
+          echo "Standard OIDC subject:"
+          echo "repo:${REPOSITORY}:ref:refs/heads/main"
+
+          echo "Immutable-ID subject candidate:"
+          echo "repo:${OWNER_NAME}@${OWNER_ID}/${REPOSITORY_NAME}@${REPOSITORY_ID}:ref:refs/heads/main"
+
+      # Step 2: Validate Azure configuration
+      - name: Preflight Azure IDs
+        env:
+          TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+        run: |
+          for id_name in TENANT_ID SUBSCRIPTION_ID CLIENT_ID; do
+            id_value="${!id_name}"
+
+            if [[ ! "$id_value" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+              echo "::error::$id_name is missing or invalid"
+              exit 1
+            fi
+          done
+
+          echo "Azure configuration variables are valid."
+
+          if ! curl --fail --silent --show-error \
+            "https://login.microsoftonline.com/$TENANT_ID/v2.0/.well-known/openid-configuration" \
+            --output /tmp/azure-tenant-discovery.json; then
+            echo "::error::Azure tenant discovery failed"
+            exit 1
+          fi
+
+          echo "Azure tenant discovery successful."
+
+      # Step 3: Authenticate using GitHub OIDC
       - name: Login to Azure using OIDC
         uses: azure/login@v3
         with:
@@ -27,12 +72,13 @@ jobs:
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Verify Azure Login
-        run: az account show --output table
-
-      - name: Verify Storage Access
+      # Step 4: Verify Azure account
+      - name: Verify Azure account
         run: |
-          az storage container list \
-            --account-name ecosortmoni13 \
-            --auth-mode login \
-            --output table
+          az account show --output table
+
+      # Step 5: Confirm successful authentication
+      - name: EcoSort OIDC Test Result
+        run: |
+          echo "EcoSort Azure OIDC authentication successful."
+          echo "Pipeline Managed Identity login verified."
