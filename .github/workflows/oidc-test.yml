@@ -31,7 +31,8 @@ jobs:
         run: az account show --output table
 
       - name: Verify Storage Access
-        run: az storage container list \
-          --account-name ecosortmoni13 \
-          --auth-mode login \
-          --output table
+        run: |
+          az storage container list \
+            --account-name ecosortmoni13 \
+            --auth-mode login \
+            --output table
