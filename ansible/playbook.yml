@@ -1,0 +1,94 @@
+---
+- name: Configure EcoSort Nginx Web Server
+  hosts: ecosort
+  become: true
+
+  tasks:
+    - name: Update apt cache
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Install Nginx and unzip
+      ansible.builtin.apt:
+        name:
+          - nginx
+          - unzip
+          - curl
+        state: present
+
+    - name: Create EcoSort application directory
+      ansible.builtin.file:
+        path: /var/www/ecosort
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Create initial EcoSort homepage
+      ansible.builtin.copy:
+        dest: /var/www/ecosort/index.html
+        content: |
+          <!DOCTYPE html>
+          <html>
+          <head>
+            <title>EcoSort</title>
+          </head>
+          <body>
+            <h1>EcoSort Application</h1>
+            <p>Azure VM and Nginx configured successfully.</p>
+          </body>
+          </html>
+        owner: root
+        group: root
+        mode: "0644"
+        force: false
+
+    - name: Configure Nginx to listen on localhost
+      ansible.builtin.copy:
+        dest: /etc/nginx/sites-available/ecosort
+        content: |
+          server {
+              listen 127.0.0.1:80;
+              server_name localhost;
+
+              root /var/www/ecosort;
+              index index.html;
+
+              location / {
+                  try_files $uri $uri/ =404;
+              }
+          }
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart Nginx
+
+    - name: Disable default Nginx site
+      ansible.builtin.file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+      notify: Restart Nginx
+
+    - name: Enable EcoSort site
+      ansible.builtin.file:
+        src: /etc/nginx/sites-available/ecosort
+        dest: /etc/nginx/sites-enabled/ecosort
+        state: link
+      notify: Restart Nginx
+
+    - name: Verify Nginx configuration
+      ansible.builtin.command: nginx -t
+      changed_when: false
+
+    - name: Start and enable Nginx
+      ansible.builtin.systemd:
+        name: nginx
+        state: started
+        enabled: true
+
+  handlers:
+    - name: Restart Nginx
+      ansible.builtin.systemd:
+        name: nginx
+        state: restarted
