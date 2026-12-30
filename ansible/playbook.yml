@@ -52,7 +52,7 @@
               listen 127.0.0.1:80;
               server_name localhost;
 
-              root /var/www/ecosort;
+              root /var/www/ecosort/current;
               index index.html;
 
               location / {
