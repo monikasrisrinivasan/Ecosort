@@ -309,7 +309,7 @@ jobs:
 
           SCRIPT_B64="$(base64 -w 0 scripts/deploy.sh)"
 
-          REMOTE_COMMAND="printf '%s' '$SCRIPT_B64' | base64 -d | bash -s -- '$ZIP_NAME' '$SHA_NAME' '$GITHUB_SHA' '$GITHUB_RUN_ID' '$RUNTIME_CLIENT_ID' '$RELEASE_VERSION'"
+          REMOTE_COMMAND="printf '%s' '$SCRIPT_B64' | base64 -d | bash -s -- '$ZIP_NAME' '$SHA_NAME' '$GITHUB_SHA' '$GITHUB_RUN_ID' '$RUNTIME_CLIENT_ID' '$RELEASE_VERSION' 'false'"
 
           az vm run-command invoke \
             --resource-group "$RESOURCE_GROUP" \

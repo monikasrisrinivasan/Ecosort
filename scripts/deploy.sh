@@ -53,37 +53,78 @@ rollback() {
         return 0
     fi
 
-    if [[ "$SWITCHED" -eq 1 ]]; then
-
-        log "Deployment failed after release activation"
-
-        if [[ -n "$PREVIOUS_RELEASE" &&
-              -d "$PREVIOUS_RELEASE" ]]; then
-
-            ln -s "$PREVIOUS_RELEASE" "$CURRENT.rollback"
-
-            mv -Tf "$CURRENT.rollback" "$CURRENT"
-
-            log "ROLLBACK_OK previous=$PREVIOUS_RELEASE"
-
-        else
-
-            rm -f "$CURRENT.rollback"
-            rm -f "$CURRENT"
-
-            log "No previous release available; failed release deactivated"
-
-        fi
-
+    if [[ "$SWITCHED" -ne 1 ]]; then
+        return 0
     fi
 
-    if [[ "$CREATED" -eq 1 ]]; then
+    log "DEPLOYMENT FAILURE: starting automatic rollback"
 
-        if [[ "$CURRENT" != "$NEW_RELEASE" ]]; then
-            rm -rf "$NEW_RELEASE"
-        fi
+    if [[ -z "$PREVIOUS_RELEASE" ||
+          ! -d "$PREVIOUS_RELEASE" ]]; then
 
+        log "ERROR: No valid previous release available"
+        return 1
     fi
+
+    TEMP_LINK="$BASE/current.rollback.$$"
+
+    if ! ln -s "$PREVIOUS_RELEASE" "$TEMP_LINK"; then
+        log "ERROR: Cannot create rollback symlink"
+        return 1
+    fi
+
+    if ! mv -Tf "$TEMP_LINK" "$CURRENT"; then
+        rm -f "$TEMP_LINK"
+        log "ERROR: Cannot restore previous release"
+        return 1
+    fi
+
+    log "Previous release restored: $PREVIOUS_RELEASE"
+
+    # Verify restored HTTP health
+    if ! curl -fsS \
+        http://127.0.0.1/health.json \
+        -o "$WORKDIR/rollback-health.json"; then
+
+        log "ERROR: Restored release health check failed"
+        return 1
+    fi
+
+    # Compare the served version and commit with
+    # the previous release metadata
+    if ! python3 - \
+        "$PREVIOUS_RELEASE/version.json" \
+        "$WORKDIR/rollback-version.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as f:
+    expected = json.load(f)
+
+import urllib.request
+
+with urllib.request.urlopen(
+    "http://127.0.0.1/version.json",
+    timeout=10
+) as response:
+    actual = json.load(response)
+
+assert actual.get("version") == expected.get("version")
+assert actual.get("commit") == expected.get("commit")
+
+print("Previous release version and commit verified")
+PY
+    then
+        log "ERROR: Previous release verification failed"
+        return 1
+    fi
+
+    log "ROLLBACK_OK"
+    log "Restored version: $(python3 -c \
+      'import json,sys; print(json.load(open(sys.argv[1]))["version"])' \
+      "$PREVIOUS_RELEASE/version.json")"
+
+    log "Restored release: $PREVIOUS_RELEASE"
 }
 
 # ==========================================
