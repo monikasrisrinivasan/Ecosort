@@ -13,6 +13,7 @@ EXPECTED_COMMIT="${3:?Commit SHA required}"
 BUILD_ID="${4:?Build ID required}"
 RUNTIME_CLIENT_ID="${5:?Runtime identity Client ID required}"
 RELEASE_VERSION="${6:?Release version required}"
+FAIL_AFTER_SWITCH="${7:-false}"
 
 STORAGE_ACCOUNT="ecosortmoni13"
 CONTAINER="ecosort-releases"
@@ -289,6 +290,11 @@ mv -Tf "$CURRENT.next" "$CURRENT"
 SWITCHED=1
 
 log "New release activated: $NEW_RELEASE"
+# Controlled automatic rollback test
+if [[ "$FAIL_AFTER_SWITCH" == "true" ]]; then
+    log "TEST: Simulating post-switch validation failure"
+    exit 1
+fi
 
 # ==========================================
 # HTTP VALIDATION
