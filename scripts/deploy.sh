@@ -1,12 +1,18 @@
+
 #!/usr/bin/env bash
+
 set -Eeuo pipefail
 
-# Arguments are supplied by the reviewed GitHub Actions deployment job.
+# ==========================================
+# ECOSORT AZURE DEPLOYMENT
+# ==========================================
+
 ZIP_NAME="${1:?ZIP filename required}"
 SHA_NAME="${2:?Checksum filename required}"
 EXPECTED_COMMIT="${3:?Commit SHA required}"
 BUILD_ID="${4:?Build ID required}"
 RUNTIME_CLIENT_ID="${5:?Runtime identity Client ID required}"
+RELEASE_VERSION="${6:?Release version required}"
 
 STORAGE_ACCOUNT="ecosortmoni13"
 CONTAINER="ecosort-releases"
@@ -15,57 +21,113 @@ BASE="/var/www/ecosort"
 RELEASES="$BASE/releases"
 CURRENT="$BASE/current"
 
-RELEASE_NAME="v1.0.0-${EXPECTED_COMMIT}"
+RELEASE_NAME="v${RELEASE_VERSION}-${EXPECTED_COMMIT}"
 NEW_RELEASE="$RELEASES/$RELEASE_NAME"
 
 WORKDIR="$(mktemp -d)"
+
 PREVIOUS_RELEASE=""
 SWITCHED=0
 SUCCESS=0
+CREATED=0
 
 STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+# ==========================================
+# LOGGING
+# ==========================================
 
 log() {
     printf '%s %s\n' \
       "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"
 }
 
-rollback() {
-    if [[ "$SUCCESS" -eq 0 && "$SWITCHED" -eq 1 ]]; then
-        log "Deployment failed after switching release"
+# ==========================================
+# ROLLBACK
+# ==========================================
 
-        if [[ -n "$PREVIOUS_RELEASE" && -d "$PREVIOUS_RELEASE" ]]; then
+rollback() {
+
+    if [[ "$SUCCESS" -eq 1 ]]; then
+        return 0
+    fi
+
+    if [[ "$SWITCHED" -eq 1 ]]; then
+
+        log "Deployment failed after release activation"
+
+        if [[ -n "$PREVIOUS_RELEASE" &&
+              -d "$PREVIOUS_RELEASE" ]]; then
+
             ln -s "$PREVIOUS_RELEASE" "$CURRENT.rollback"
+
             mv -Tf "$CURRENT.rollback" "$CURRENT"
 
             log "ROLLBACK_OK previous=$PREVIOUS_RELEASE"
+
         else
-            log "ROLLBACK_FAILED no previous release available"
+
+            rm -f "$CURRENT.rollback"
+            rm -f "$CURRENT"
+
+            log "No previous release available; failed release deactivated"
+
         fi
+
+    fi
+
+    if [[ "$CREATED" -eq 1 ]]; then
+
+        if [[ "$CURRENT" != "$NEW_RELEASE" ]]; then
+            rm -rf "$NEW_RELEASE"
+        fi
+
     fi
 }
 
-cleanup() {
-    status=$?
+# ==========================================
+# CLEANUP
+# ==========================================
 
-    if [[ "$status" -ne 0 ]]; then
+cleanup() {
+
+    STATUS=$?
+
+    if [[ "$STATUS" -ne 0 ]]; then
+
         rollback
-        log "DEPLOYMENT_FAILED build=$BUILD_ID commit=$EXPECTED_COMMIT"
+
+        log "DEPLOYMENT_FAILED"
+        log "Build=$BUILD_ID"
+        log "Commit=$EXPECTED_COMMIT"
+        log "Version=$RELEASE_VERSION"
+
     fi
 
     rm -rf "$WORKDIR"
+
+    return "$STATUS"
 }
 
 trap cleanup EXIT
 
+# ==========================================
+# DEPLOYMENT START
+# ==========================================
+
 log "Starting EcoSort deployment"
+
+log "Release version: $RELEASE_VERSION"
 log "Build ID: $BUILD_ID"
 log "Commit: $EXPECTED_COMMIT"
 log "Started UTC: $STARTED_AT"
 
 mkdir -p "$RELEASES"
 
-# Authenticate with the VM runtime identity.
+# ==========================================
+# AZURE MANAGED IDENTITY LOGIN
+# ==========================================
+
 az login \
   --identity \
   --client-id "$RUNTIME_CLIENT_ID" \
@@ -74,7 +136,10 @@ az login \
 
 log "Managed identity authentication successful"
 
-# Download the release package.
+# ==========================================
+# DOWNLOAD RELEASE PACKAGE
+# ==========================================
+
 az storage blob download \
   --account-name "$STORAGE_ACCOUNT" \
   --container-name "$CONTAINER" \
@@ -83,7 +148,8 @@ az storage blob download \
   --auth-mode login \
   --output none
 
-# Download the checksum.
+# Download checksum
+
 az storage blob download \
   --account-name "$STORAGE_ACCOUNT" \
   --container-name "$CONTAINER" \
@@ -94,30 +160,31 @@ az storage blob download \
 
 log "Release files downloaded"
 
-# Verify the checksum before extraction.
+# ==========================================
+# VERIFY SHA256 CHECKSUM
+# ==========================================
+
 (
     cd "$WORKDIR"
+
     sha256sum -c "$SHA_NAME"
 )
 
 log "SHA256 verification successful"
 
-# Refuse to replace an existing release directory.
-if [[ -e "$NEW_RELEASE" ]]; then
-    log "Release already exists: $NEW_RELEASE"
-    exit 1
-fi
+# ==========================================
+# VALIDATE ZIP CONTENTS
+# ==========================================
 
-mkdir -p "$NEW_RELEASE"
-
-# Reject unsafe ZIP paths before extraction.
 python3 - "$WORKDIR/$ZIP_NAME" <<'PY'
 import sys
 import zipfile
 from pathlib import PurePosixPath
 
 with zipfile.ZipFile(sys.argv[1]) as archive:
+
     for item in archive.infolist():
+
         name = item.filename
         path = PurePosixPath(name)
 
@@ -129,12 +196,30 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
         ):
             raise SystemExit(f"Unsafe ZIP entry: {name}")
 
-print("ZIP path validation passed")
+print("ZIP path validation successful")
 PY
+
+# ==========================================
+# CREATE VERSION-SPECIFIC RELEASE
+# ==========================================
+
+if [[ -e "$NEW_RELEASE" ]]; then
+
+    log "Release already exists: $NEW_RELEASE"
+
+    exit 1
+
+fi
+
+mkdir -p "$NEW_RELEASE"
+CREATED=1
 
 unzip -q "$WORKDIR/$ZIP_NAME" -d "$NEW_RELEASE"
 
-# Verify required application files.
+# ==========================================
+# VERIFY REQUIRED FILES
+# ==========================================
+
 for file in \
     index.html \
     app.js \
@@ -143,89 +228,161 @@ for file in \
     health.json \
     version.json
 do
+
     test -s "$NEW_RELEASE/$file"
+
+    log "Verified: $file"
+
 done
 
-# Verify release metadata.
-python3 - "$NEW_RELEASE/version.json" "$EXPECTED_COMMIT" <<'PY'
+# ==========================================
+# VERIFY RELEASE METADATA
+# ==========================================
+
+python3 - \
+  "$NEW_RELEASE/version.json" \
+  "$EXPECTED_COMMIT" \
+  "$RELEASE_VERSION" <<'PY'
+
 import json
 import sys
 
-path, expected_commit = sys.argv[1:]
+path, expected_commit, expected_version = sys.argv[1:]
 
-with open(path, encoding="utf-8") as f:
-    data = json.load(f)
+with open(path, encoding="utf-8") as file:
+    data = json.load(file)
 
-assert data.get("version") == "1.0.0", "Incorrect release version"
-assert data.get("commit") == expected_commit, "Incorrect commit SHA"
+assert data.get("version") == expected_version, \
+    "Incorrect release version"
+
+assert data.get("commit") == expected_commit, \
+    "Incorrect commit SHA"
 
 print("Release metadata verified")
 PY
 
-python3 -m json.tool "$NEW_RELEASE/health.json" >/dev/null
+python3 -m json.tool \
+  "$NEW_RELEASE/health.json" > /dev/null
 
-log "Pre-switch validation passed"
+log "Pre-deployment validation successful"
 
-# Save the previous working release.
+# ==========================================
+# SAVE PREVIOUS RELEASE
+# ==========================================
+
 if [[ -L "$CURRENT" ]]; then
-    PREVIOUS_RELEASE="$(readlink -f "$CURRENT")"
+
+    PREVIOUS_RELEASE="$(readlink -f "$CURRENT" || true)"
+
 fi
 
 log "Previous release: ${PREVIOUS_RELEASE:-none}"
 
-# Atomically activate the new release.
+# ==========================================
+# ATOMIC RELEASE SWITCH
+# ==========================================
+
 ln -s "$NEW_RELEASE" "$CURRENT.next"
+
 mv -Tf "$CURRENT.next" "$CURRENT"
+
 SWITCHED=1
 
-log "Activated release: $NEW_RELEASE"
+log "New release activated: $NEW_RELEASE"
 
-# Post-switch HTTP validation.
-curl --fail --silent --show-error \
-  http://127.0.0.1/ \
-  -o /dev/null
+# ==========================================
+# HTTP VALIDATION
+# ==========================================
 
-curl --fail --silent --show-error \
-  http://127.0.0.1/app.js \
-  -o /dev/null
+for file in \
+    / \
+    /index.html \
+    /app.js \
+    /logic.js \
+    /styles.css \
+    /health.json \
+    /version.json
+do
 
-curl --fail --silent --show-error \
-  http://127.0.0.1/logic.js \
-  -o /dev/null
+    curl \
+      --fail \
+      --silent \
+      --show-error \
+      "http://127.0.0.1$file" \
+      -o /dev/null
 
-curl --fail --silent --show-error \
-  http://127.0.0.1/styles.css \
-  -o /dev/null
+    log "HTTP validation passed: $file"
 
-curl --fail --silent --show-error \
+done
+
+# ==========================================
+# VERIFY SERVED HEALTH JSON
+# ==========================================
+
+curl \
+  --fail \
+  --silent \
+  --show-error \
   http://127.0.0.1/health.json \
-  -o /dev/null
+  -o "$WORKDIR/served-health.json"
 
-# Verify the actual served version, not only the extracted file.
-curl --fail --silent --show-error \
+python3 -m json.tool \
+  "$WORKDIR/served-health.json" > /dev/null
+
+log "Health endpoint verified"
+
+# ==========================================
+# VERIFY ACTUAL SERVED VERSION
+# ==========================================
+
+curl \
+  --fail \
+  --silent \
+  --show-error \
   http://127.0.0.1/version.json \
   -o "$WORKDIR/served-version.json"
 
-python3 - "$WORKDIR/served-version.json" "$EXPECTED_COMMIT" <<'PY'
+python3 - \
+  "$WORKDIR/served-version.json" \
+  "$EXPECTED_COMMIT" \
+  "$RELEASE_VERSION" <<'PY'
+
 import json
 import sys
 
-path, expected_commit = sys.argv[1:]
+path, expected_commit, expected_version = sys.argv[1:]
 
-with open(path, encoding="utf-8") as f:
-    data = json.load(f)
+with open(path, encoding="utf-8") as file:
+    data = json.load(file)
 
-assert data.get("version") == "1.0.0"
-assert data.get("commit") == expected_commit
+assert data.get("version") == expected_version, \
+    "Incorrect active version"
+
+assert data.get("commit") == expected_commit, \
+    "Incorrect active commit"
 
 print("Active HTTP release verified")
 PY
 
+# ==========================================
+# DEPLOYMENT SUCCESS
+# ==========================================
+
 SUCCESS=1
 
+COMPLETED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+log "=========================================="
+log "ECOSORT DEPLOYMENT SUCCESS"
+log "=========================================="
+
+log "Version: $RELEASE_VERSION"
+log "Build ID: $BUILD_ID"
+log "Commit: $EXPECTED_COMMIT"
 log "Current release: $NEW_RELEASE"
 log "Previous release: ${PREVIOUS_RELEASE:-none}"
-log "Completed UTC: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-log "Deployment status: SUCCESS"
+log "Started UTC: $STARTED_AT"
+log "Completed UTC: $COMPLETED_AT"
+log "Status: SUCCESS"
 
 echo "ECOSORT_DEPLOY_SUCCESS:$EXPECTED_COMMIT"
