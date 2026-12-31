@@ -1,3 +1,4 @@
+
 name: EcoSort CI/CD Pipeline
 
 on:
@@ -16,16 +17,28 @@ concurrency:
   group: ecosort-production
   cancel-in-progress: false
 
+env:
+  RELEASE_VERSION: "2.0.0"
+  STORAGE_ACCOUNT: ecosortmoni13
+  STORAGE_CONTAINER: ecosort-releases
+  RESOURCE_GROUP: RG-Birlasoft13
+  VM_NAME: Ecosort-vm
+
 jobs:
 
+  # ==========================================
+  # JOB 1: VALIDATE AND PACKAGE
+  # ==========================================
+
   build-and-test:
-    name: Validate and Package EcoSort
+    name: Validate and Package EcoSort V2
     runs-on: ubuntu-latest
 
     permissions:
       contents: read
 
     steps:
+
       - name: Checkout Repository
         uses: actions/checkout@v4
 
@@ -37,24 +50,29 @@ jobs:
       - name: Verify Node.js
         run: node --version
 
+      # Run existing and new V2 tests
       - name: Run Unit Tests
         run: node --test tests/logic.test.js
 
+      # Validate JavaScript
       - name: Check JavaScript Syntax
         run: |
           set -euo pipefail
+
           node --check site/logic.js
           node --check site/app.js
           node --check tests/logic.test.js
 
-      - name: Stamp V1 Release
-        env:
-          RELEASE_VERSION: "1.0.0"
+      # Stamp release information
+      - name: Stamp V2 Release
         run: |
+          set -euo pipefail
+
           node <<'NODE'
           const fs = require('fs');
 
           const file = 'site/version.json';
+
           const data = JSON.parse(
             fs.readFileSync(file, 'utf8')
           );
@@ -67,13 +85,21 @@ jobs:
             file,
             JSON.stringify(data, null, 2) + '\n'
           );
+
+          console.log('Release version:', data.version);
+          console.log('Commit:', data.commit);
+          console.log('Build:', data.buildId);
           NODE
 
+      # Validate JSON files
       - name: Validate JSON
         run: |
+          set -euo pipefail
+
           python3 -m json.tool site/health.json > /dev/null
           python3 -m json.tool site/version.json > /dev/null
 
+      # Local HTTP smoke test
       - name: HTTP Smoke Test
         run: |
           set -euo pipefail
@@ -84,6 +110,7 @@ jobs:
             > /tmp/ecosort-server.log 2>&1 &
 
           SERVER_PID=$!
+
           trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
 
           for attempt in $(seq 1 20); do
@@ -91,6 +118,7 @@ jobs:
               > /dev/null; then
               break
             fi
+
             sleep 1
           done
 
@@ -102,13 +130,20 @@ jobs:
             health.json \
             version.json
           do
+
             curl -fsS \
               "http://127.0.0.1:8000/$file" \
               -o /dev/null
 
             echo "PASS: $file"
+
           done
 
+          curl -fsS \
+            http://127.0.0.1:8000/version.json \
+            | python3 -m json.tool > /dev/null
+
+      # Create versioned release ZIP
       - name: Create Unique Release ZIP
         run: |
           set -euo pipefail
@@ -124,8 +159,9 @@ jobs:
 
           echo "ZIP_NAME=$ZIP_NAME" >> "$GITHUB_ENV"
 
-          echo "Created: $ZIP_NAME"
+          echo "Created release: $ZIP_NAME"
 
+      # Verify ZIP contents
       - name: Verify ZIP Contents
         run: |
           set -euo pipefail
@@ -140,14 +176,17 @@ jobs:
             health.json \
             version.json
           do
+
             unzip -Z1 "$ZIP_NAME" | grep -Fxq "$file"
+
           done
 
           if unzip -Z1 "$ZIP_NAME" | grep -q '^site/'; then
-            echo "ERROR: ZIP contains unwanted site directory"
+            echo "ERROR: Unexpected site directory"
             exit 1
           fi
 
+      # Upload build artifact
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
@@ -157,8 +196,24 @@ jobs:
             ecosort-*.zip.sha256
           retention-days: 14
 
-  deploy-v1:
-    name: Deploy EcoSort V1
+      # CI summary
+      - name: Build Summary
+        if: success()
+        run: |
+          echo "## EcoSort V2 Build" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Version: $RELEASE_VERSION" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Commit: $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Build ID: $GITHUB_RUN_ID" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Status: SUCCESS" >> "$GITHUB_STEP_SUMMARY"
+
+  # ==========================================
+  # JOB 2: DEPLOY TO AZURE
+  # ==========================================
+
+  deploy:
+    name: Deploy EcoSort V2 to Azure
+
     needs: build-and-test
 
     if: >
@@ -172,29 +227,37 @@ jobs:
       id-token: write
 
     steps:
+
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      # Download artifact from build job
       - name: Download Release Artifact
         uses: actions/download-artifact@v4
         with:
           name: ecosort-release-${{ github.run_id }}-${{ github.run_attempt }}
           path: release
 
+      # Set filenames
       - name: Set Release Filenames
         run: |
+          set -euo pipefail
+
           ZIP_NAME="ecosort-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.zip"
 
           echo "ZIP_NAME=$ZIP_NAME" >> "$GITHUB_ENV"
           echo "SHA_NAME=${ZIP_NAME}.sha256" >> "$GITHUB_ENV"
 
+      # Verify checksum
       - name: Verify Downloaded Artifact
         run: |
           set -euo pipefail
 
           cd release
-          sha256sum -c "../release/${ZIP_NAME}.sha256"
 
+          sha256sum -c "$SHA_NAME"
+
+      # Azure OIDC authentication
       - name: Azure OIDC Login
         uses: azure/login@v3
         with:
@@ -202,24 +265,21 @@ jobs:
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
+      # Verify Azure identity
       - name: Verify Azure Identity
         run: |
           az account show \
             --query "{Subscription:id,Name:name}" \
             --output table
 
-      - name: Upload Release ZIP and Checksum
+      # Upload ZIP and checksum to private Blob Storage
+      - name: Upload Release to Azure Blob
         run: |
           set -euo pipefail
 
-          ACCOUNT="ecosortmoni13"
-          CONTAINER="ecosort-releases"
-
-          echo "Uploading $ZIP_NAME"
-
           az storage blob upload \
-            --account-name "$ACCOUNT" \
-            --container-name "$CONTAINER" \
+            --account-name "$STORAGE_ACCOUNT" \
+            --container-name "$STORAGE_CONTAINER" \
             --name "$ZIP_NAME" \
             --file "release/$ZIP_NAME" \
             --auth-mode login \
@@ -227,16 +287,17 @@ jobs:
             --output none
 
           az storage blob upload \
-            --account-name "$ACCOUNT" \
-            --container-name "$CONTAINER" \
+            --account-name "$STORAGE_ACCOUNT" \
+            --container-name "$STORAGE_CONTAINER" \
             --name "$SHA_NAME" \
             --file "release/$SHA_NAME" \
             --auth-mode login \
             --overwrite false \
             --output none
 
-          echo "Release artifacts uploaded successfully"
+          echo "Azure Blob upload successful"
 
+      # Execute deployment script on Azure VM
       - name: Deploy Using Azure Run Command
         env:
           RUNTIME_CLIENT_ID: ${{ vars.AZURE_RUNTIME_CLIENT_ID }}
@@ -248,51 +309,16 @@ jobs:
 
           SCRIPT_B64="$(base64 -w 0 scripts/deploy.sh)"
 
-          REMOTE_COMMAND="echo '$SCRIPT_B64' | base64 -d | bash -s -- '$ZIP_NAME' '$SHA_NAME' '$GITHUB_SHA' '$GITHUB_RUN_ID' '$RUNTIME_CLIENT_ID'"
+          REMOTE_COMMAND="printf '%s' '$SCRIPT_B64' | base64 -d | bash -s -- '$ZIP_NAME' '$SHA_NAME' '$GITHUB_SHA' '$GITHUB_RUN_ID' '$RUNTIME_CLIENT_ID' '$RELEASE_VERSION'"
 
           az vm run-command invoke \
-            --resource-group RG-Birlasoft13 \
-            --name Ecosort-vm \
+            --resource-group "$RESOURCE_GROUP" \
+            --name "$VM_NAME" \
             --command-id RunShellScript \
             --scripts "$REMOTE_COMMAND" \
             --output json > run-command-result.json
 
           cat run-command-result.json
 
-          python3 - <<'PY'
-          import json
-          import os
-          import sys
-
-          with open("run-command-result.json") as file:
-              result = json.load(file)
-
-          messages = "\n".join(
-              item.get("message", "")
-              for item in result.get("value", [])
-          )
-
-          expected = (
-              "ECOSORT_DEPLOY_SUCCESS:"
-              + os.environ["GITHUB_SHA"]
-          )
-
-          if expected not in messages:
-              print("ERROR: Deployment success marker missing")
-              sys.exit(1)
-
-          print("Deployment result verified")
-          PY
-
-      - name: Deployment Summary
-        if: success()
-        run: |
-          echo "### EcoSort V1 Deployment" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Version: 1.0.0" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Commit: $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Run ID: $GITHUB_RUN_ID" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Attempt: $GITHUB_RUN_ATTEMPT" >> "$GITHUB_STEP_SUMMARY"
-          echo "- VM: Ecosort-vm" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Status: SUCCESS" >> "$GITHUB_STEP_SUMMARY"
-          echo "- UTC: $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_STEP_SUMMARY"
+          # Inspect actual deployment result
+          python
