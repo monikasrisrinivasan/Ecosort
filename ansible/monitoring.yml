@@ -1,0 +1,64 @@
+
+---
+- name: Configure EcoSort Monitoring
+  hosts: ecosort
+  become: true
+
+  tasks:
+    - name: Update apt cache
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Install Prometheus and Exporters
+      ansible.builtin.apt:
+        name:
+          - prometheus
+          - prometheus-node-exporter
+          - prometheus-blackbox-exporter
+        state: present
+
+    # Configure Prometheus
+    - name: Configure Prometheus localhost binding
+      ansible.builtin.lineinfile:
+        path: /etc/default/prometheus
+        regexp: '^ARGS='
+        line: 'ARGS="--web.listen-address=127.0.0.1:9090"'
+      register: prometheus_config
+
+    # Configure Node Exporter
+    - name: Configure Node Exporter localhost binding
+      ansible.builtin.lineinfile:
+        path: /etc/default/prometheus-node-exporter
+        regexp: '^ARGS='
+        line: 'ARGS="--web.listen-address=127.0.0.1:9100"'
+      register: node_exporter_config
+
+    # Configure Blackbox Exporter
+    - name: Configure Blackbox Exporter localhost binding
+      ansible.builtin.lineinfile:
+        path: /etc/default/prometheus-blackbox-exporter
+        regexp: '^ARGS='
+        line: 'ARGS="--config.file /etc/prometheus/blackbox.yml --web.listen-address=127.0.0.1:9115"'
+      register: blackbox_config
+
+    # Enable and start Prometheus
+    - name: Enable and start Prometheus
+      ansible.builtin.systemd:
+        name: prometheus
+        enabled: true
+        state: "{{ 'restarted' if prometheus_config.changed else 'started' }}"
+
+    # Enable and start Node Exporter
+    - name: Enable and start Node Exporter
+      ansible.builtin.systemd:
+        name: prometheus-node-exporter
+        enabled: true
+        state: "{{ 'restarted' if node_exporter_config.changed else 'started' }}"
+
+    # Enable and start Blackbox Exporter
+    - name: Enable and start Blackbox Exporter
+      ansible.builtin.systemd:
+        name: prometheus-blackbox-exporter
+        enabled: true
+        state: "{{ 'restarted' if blackbox_config.changed else 'started' }}"
